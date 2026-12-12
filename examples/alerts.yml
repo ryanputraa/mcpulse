@@ -1,0 +1,22 @@
+groups:
+  - name: minecraft
+    rules:
+      - alert: MinecraftServerDown
+        expr: minecraft_up == 0
+        for: 2m
+        labels:
+          severity: page
+        annotations:
+          summary: "{{ $labels.target }} has not answered a status ping for 2 minutes"
+
+      - alert: MinecraftServerFull
+        expr: minecraft_players_online / minecraft_players_max > 0.95
+        for: 10m
+        annotations:
+          summary: "{{ $labels.target }} is nearly full ({{ $value | humanizePercentage }})"
+
+      - alert: MinecraftSlowPing
+        expr: minecraft_latency_seconds > 0.25
+        for: 5m
+        annotations:
+          summary: "{{ $labels.target }} pings slower than 250 ms"
