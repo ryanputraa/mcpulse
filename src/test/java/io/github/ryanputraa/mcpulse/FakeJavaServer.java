@@ -42,6 +42,8 @@ public final class FakeJavaServer implements AutoCloseable {
     public volatile byte[] raw = new byte[0];
     public volatile String legacyReply = "§1\u000074\u00001.6.4\u0000A Legacy Server\u00003\u000020";
     public volatile long trickleDelayMillis = 150;
+    /** In LEGACY mode, reset a modern handshake's connection instead of closing it cleanly. */
+    public volatile boolean resetModernHandshakes;
 
     public FakeJavaServer(String statusJson) throws IOException {
         this(statusJson, 0);
@@ -86,7 +88,7 @@ public final class FakeJavaServer implements AutoCloseable {
                 return;
             }
             if (mode == Mode.LEGACY) {
-                legacy(in, out);
+                legacy(client, in, out);
                 return;
             }
             VarInt.read(in); // length
@@ -132,9 +134,12 @@ public final class FakeJavaServer implements AutoCloseable {
     }
 
     /** Pre-1.7 servers: a modern handshake gets the connection closed; 0xFE gets a kick with the status. */
-    private void legacy(DataInputStream in, DataOutputStream out) throws IOException {
+    private void legacy(Socket client, DataInputStream in, DataOutputStream out) throws IOException {
         int first = in.readUnsignedByte();
         if (first != 0xFE) {
+            if (resetModernHandshakes) {
+                client.setSoLinger(true, 0); // close() now sends RST
+            }
             return; // what a 1.6 server does with a packet it doesn't know
         }
         out.writeByte(0xFF);

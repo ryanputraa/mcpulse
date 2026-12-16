@@ -197,6 +197,19 @@ class JavaPingerTest {
     }
 
     @Test
+    void fallsBackWhenTheOldServerResetsTheConnection() throws Exception {
+        try (FakeJavaServer server = new FakeJavaServer("{}")) {
+            server.mode = FakeJavaServer.Mode.LEGACY;
+            server.resetModernHandshakes = true;
+            for (int i = 0; i < 5; i++) {
+                JavaStatus s = pinger(2000).ping(server.address());
+                assertTrue(s.legacy());
+                assertEquals("A Legacy Server", s.motd());
+            }
+        }
+    }
+
+    @Test
     void writesTheLegacyPingTheWay16ClientsDid() {
         byte[] ping = JavaPinger.legacyPing("ab", 25565);
         byte[] expected = {

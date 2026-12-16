@@ -123,6 +123,15 @@ public final class JavaPinger {
                     throw new NotModernException(e.getMessage(), e);
                 }
                 throw e;
+            } catch (SocketTimeoutException e) {
+                throw e;
+            } catch (IOException e) {
+                // An old server that closes with our handshake still unread makes the OS send a
+                // reset rather than a clean close.
+                if (raw.count() == 0) {
+                    throw new NotModernException("the server reset the connection before answering", e);
+                }
+                throw e;
             }
         } catch (ProbeException e) {
             throw e;
