@@ -2,18 +2,23 @@ package io.github.ryanputraa.mcpulse.protocol;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
-import java.io.DataOutputStream;
 import java.io.EOFException;
+import java.io.FilterInputStream;
 import java.io.IOException;
+import java.io.OutputStream;
+import java.io.UncheckedIOException;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.net.SocketTimeoutException;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
 
 /**
  * The Java Edition Server List Ping (1.7 and later): handshake, status request, then a ping for
@@ -21,68 +26,108 @@ import java.util.List;
  */
 public final class JavaPinger {
     public static final int DEFAULT_PORT = 25565;
-    private static final int MAX_STATUS_BYTES = 32767 * 4;
+    /**
+     * Largest status packet accepted. Vanilla caps the JSON at 32767 characters (under 100 KB of
+     * UTF-8); some modded servers and proxies send more, so leave room, but never let a server
+     * make us allocate whatever length it claims.
+     */
+    static final int MAX_PACKET_BYTES = 256 * 1024;
+    private static final byte[] STATUS_REQUEST = {0x01, 0x00}; // length 1, packet 0x00
     private static final ObjectMapper JSON = new ObjectMapper();
 
     private final Duration timeout;
     private final SrvResolver srv;
+    private final AddressGuard guard;
 
     public JavaPinger(Duration timeout, SrvResolver srv) {
+        this(timeout, srv, AddressGuard.ALLOW_ALL);
+    }
+
+    public JavaPinger(Duration timeout, SrvResolver srv, AddressGuard guard) {
         this.timeout = timeout;
         this.srv = srv;
+        this.guard = guard;
     }
 
+    /** Pings an address as a player would type it; the whole exchange fits in the timeout. */
     public JavaStatus ping(String address) throws ProbeException {
+        Deadline deadline = Deadline.after(timeout);
         HostPort typed = HostPort.parse(address, DEFAULT_PORT);
-        // Like the game client, only follow SRV records when no port was typed.
-        HostPort target = typed.portGiven() ? typed : srv.lookup(typed.host()).orElse(typed);
-        return ping(typed, target);
+        return ping(typed, locate(typed, deadline), deadline);
     }
 
-    JavaStatus ping(HostPort typed, HostPort target) throws ProbeException {
-        int millis = (int) Math.max(1, timeout.toMillis());
+    /**
+     * Where the game would connect for {@code typed}. Like the client, SRV records are only
+     * followed when no port was typed, and never for an IP address.
+     */
+    public HostPort locate(HostPort typed, Deadline deadline) {
+        if (typed.portGiven() || typed.isIpLiteral()) {
+            return typed;
+        }
+        return srv.lookup(typed.host(), deadline.remaining()).orElse(typed);
+    }
+
+    /**
+     * Pings {@code target}, telling it in the handshake that the player typed {@code typed}, since
+     * proxies such as Velocity and BungeeCord route on that name.
+     */
+    public JavaStatus ping(HostPort typed, HostPort target, Deadline deadline) throws ProbeException {
+        InetSocketAddress to = Net.resolve(target, guard);
         try (Socket socket = new Socket()) {
-            socket.connect(new InetSocketAddress(target.host(), target.port()), millis);
-            socket.setSoTimeout(millis);
+            socket.connect(to, deadline.remainingMillis());
             socket.setTcpNoDelay(true);
-            DataOutputStream out = new DataOutputStream(socket.getOutputStream());
-            DataInputStream in = new DataInputStream(socket.getInputStream());
-
-            long started = System.nanoTime();
-            out.write(handshake(typed.host(), target.port()));
-            out.write(new byte[] {0x01, 0x00}); // status request: length 1, packet 0x00
-            out.flush();
-
-            String json = readStatus(in);
-            long statusNanos = System.nanoTime() - started;
-
-            Duration latency = Duration.ofNanos(statusNanos);
+            DeadlineInputStream raw = new DeadlineInputStream(socket, deadline);
+            DataInputStream in = new DataInputStream(raw);
+            OutputStream out = socket.getOutputStream();
             try {
-                long token = System.currentTimeMillis();
-                long sent = System.nanoTime();
-                ByteArrayOutputStream ping = new ByteArrayOutputStream();
-                ping.write(9); // length: packet id + 8-byte long
-                ping.write(0x01);
-                new DataOutputStream(ping).writeLong(token);
-                out.write(ping.toByteArray());
+                long started = System.nanoTime();
+                ByteArrayOutputStream request = new ByteArrayOutputStream();
+                request.writeBytes(handshake(typed.host(), target.port()));
+                request.writeBytes(STATUS_REQUEST);
+                out.write(request.toByteArray());
                 out.flush();
-                VarInt.read(in);
-                if (VarInt.read(in) == 0x01 && in.readLong() == token) {
-                    latency = Duration.ofNanos(System.nanoTime() - sent);
+
+                String json = statusJson(readPacket(in, MAX_PACKET_BYTES));
+                Duration latency = Duration.ofNanos(System.nanoTime() - started);
+                JavaStatus status = parse(target, json, latency);
+                return withLatency(status, pong(in, out).orElse(latency));
+            } catch (EOFException e) {
+                if (raw.count() == 0) {
+                    throw new ProbeException("the server closed the connection before answering", e);
                 }
-            } catch (IOException e) {
-                // Some proxies close the connection after the status; the status round trip will do.
+                throw new ProbeException("the server closed the connection partway through its answer", e);
             }
-            return parse(target, json, latency);
         } catch (ProbeException e) {
             throw e;
         } catch (SocketTimeoutException e) {
-            throw new ProbeException("timed out after " + millis + " ms", e);
-        } catch (EOFException e) {
-            throw new ProbeException("the server closed the connection before answering", e);
+            throw deadline.timedOut(e);
         } catch (IOException e) {
-            throw new ProbeException(describe(e), e);
+            throw new ProbeException(Net.describe(e), e);
         }
+    }
+
+    /** Sends the ping packet and times the pong; empty when the server doesn't answer it. */
+    private static Optional<Duration> pong(DataInputStream in, OutputStream out) {
+        try {
+            long token = System.nanoTime();
+            byte[] ping = ByteBuffer.allocate(10).put((byte) 9).put((byte) 0x01).putLong(token).array();
+            long sent = System.nanoTime();
+            out.write(ping);
+            out.flush();
+            byte[] pong = readPacket(in, 64);
+            long received = System.nanoTime();
+            if (pong.length == 9 && pong[0] == 0x01 && ByteBuffer.wrap(pong, 1, 8).getLong() == token) {
+                return Optional.of(Duration.ofNanos(received - sent));
+            }
+        } catch (IOException e) {
+            // Some proxies close the connection after the status; the status round trip will do.
+        }
+        return Optional.empty();
+    }
+
+    private static JavaStatus withLatency(JavaStatus s, Duration latency) {
+        return new JavaStatus(s.address(), s.versionName(), s.protocol(), s.playersOnline(), s.playersMax(),
+                s.playerSample(), s.motd(), s.favicon(), latency, s.raw());
     }
 
     static byte[] handshake(String host, int port) {
@@ -101,29 +146,42 @@ public final class JavaPinger {
         return packet.toByteArray();
     }
 
-    private static String readStatus(DataInputStream in) throws IOException {
+    /** Reads one length-prefixed packet (id and payload), refusing lengths over {@code max}. */
+    static byte[] readPacket(DataInputStream in, int max) throws IOException {
         int length = VarInt.read(in);
-        if (length <= 0 || length > MAX_STATUS_BYTES + 10) {
+        if (length <= 0 || length > max) {
             throw new ProbeException("not a Minecraft status response (packet length " + length + ")");
         }
-        int id = VarInt.read(in);
-        if (id != 0x00) {
-            throw new ProbeException("not a Minecraft status response (packet id " + id + ")");
+        byte[] body = new byte[length];
+        in.readFully(body);
+        return body;
+    }
+
+    /** The JSON string inside a status response packet. */
+    static String statusJson(byte[] packet) throws IOException {
+        DataInputStream in = new DataInputStream(new ByteArrayInputStream(packet));
+        try {
+            int id = VarInt.read(in);
+            if (id != 0x00) {
+                throw new ProbeException("not a Minecraft status response (packet id " + id + ")");
+            }
+            int size = VarInt.read(in);
+            if (size < 0 || size > in.available()) {
+                throw new ProbeException("status JSON length " + size + " doesn't fit its packet");
+            }
+            byte[] bytes = new byte[size];
+            in.readFully(bytes);
+            return new String(bytes, StandardCharsets.UTF_8);
+        } catch (EOFException e) {
+            throw new ProbeException("the status packet was cut short", e);
         }
-        int size = VarInt.read(in);
-        if (size < 0 || size > MAX_STATUS_BYTES) {
-            throw new ProbeException("status JSON has an impossible length " + size);
-        }
-        byte[] bytes = new byte[size];
-        in.readFully(bytes);
-        return new String(bytes, StandardCharsets.UTF_8);
     }
 
     static JavaStatus parse(HostPort address, String json, Duration latency) throws ProbeException {
         JsonNode root;
         try {
             root = JSON.readTree(json);
-        } catch (IOException e) {
+        } catch (IOException | UncheckedIOException e) {
             throw new ProbeException("the server sent status that isn't valid JSON", e);
         }
         if (root == null || !root.isObject()) {
@@ -132,32 +190,66 @@ public final class JavaPinger {
         JsonNode version = root.path("version");
         JsonNode players = root.path("players");
         List<String> sample = new ArrayList<>();
-        players.path("sample").forEach(p -> {
-            String name = ChatText.stripFormatting(p.path("name").asText("")).strip();
-            if (!name.isEmpty()) {
-                sample.add(name);
-            }
-        });
+        if (players.path("sample").isArray()) {
+            players.path("sample").forEach(p -> {
+                String name = ChatText.clean(p.path("name").asText(""));
+                if (!name.isEmpty()) {
+                    sample.add(name);
+                }
+            });
+        }
+        JsonNode favicon = root.get("favicon");
         return new JavaStatus(
                 address,
-                ChatText.stripFormatting(version.path("name").asText("")).strip(),
+                ChatText.clean(version.path("name").asText("")),
                 version.path("protocol").asInt(-1),
                 players.path("online").asInt(0),
                 players.path("max").asInt(0),
                 List.copyOf(sample),
                 ChatText.plain(root.get("description")),
-                root.hasNonNull("favicon"),
+                favicon != null && favicon.isTextual() ? favicon.asText() : null,
                 latency,
                 json);
     }
 
     static String describe(IOException e) {
-        String name = e.getClass().getSimpleName();
-        return switch (name) {
-            case "ConnectException" -> "connection refused";
-            case "UnknownHostException" -> "unknown host " + e.getMessage();
-            case "NoRouteToHostException" -> "no route to host";
-            default -> e.getMessage() == null ? name : e.getMessage();
-        };
+        return Net.describe(e);
+    }
+
+    /** Applies what is left of the deadline as the socket timeout before every read. */
+    private static final class DeadlineInputStream extends FilterInputStream {
+        private final Socket socket;
+        private final Deadline deadline;
+        private long count;
+
+        DeadlineInputStream(Socket socket, Deadline deadline) throws IOException {
+            super(socket.getInputStream());
+            this.socket = socket;
+            this.deadline = deadline;
+        }
+
+        long count() {
+            return count;
+        }
+
+        @Override
+        public int read() throws IOException {
+            socket.setSoTimeout(deadline.remainingMillis());
+            int b = super.read();
+            if (b >= 0) {
+                count++;
+            }
+            return b;
+        }
+
+        @Override
+        public int read(byte[] buf, int off, int len) throws IOException {
+            socket.setSoTimeout(deadline.remainingMillis());
+            int n = super.read(buf, off, len);
+            if (n > 0) {
+                count += n;
+            }
+            return n;
+        }
     }
 }

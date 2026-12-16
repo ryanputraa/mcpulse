@@ -3,7 +3,13 @@ package io.github.ryanputraa.mcpulse.protocol;
 import java.time.Duration;
 import java.util.List;
 
-/** What a Java Edition server says about itself in the status ping. */
+/**
+ * What a Java Edition server says about itself in the status ping.
+ *
+ * @param address where the status came from, after following SRV records
+ * @param favicon the {@code data:image/png;base64,...} URI the server sent, or null
+ * @param raw the status JSON
+ */
 public record JavaStatus(
         HostPort address,
         String versionName,
@@ -12,6 +18,11 @@ public record JavaStatus(
         int playersMax,
         List<String> playerSample,
         String motd,
-        boolean hasFavicon,
+        String favicon,
         Duration latency,
-        String rawJson) {}
+        String raw) {
+
+    public boolean hasFavicon() {
+        return favicon != null;
+    }
+}
