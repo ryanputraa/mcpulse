@@ -1,5 +1,6 @@
 plugins {
     application
+    jacoco
     id("com.gradleup.shadow") version "8.3.9"
 }
 
@@ -19,6 +20,11 @@ dependencies {
     testRuntimeOnly("org.junit.platform:junit-platform-launcher")
 }
 
+tasks.withType<JavaCompile>().configureEach {
+    options.encoding = "UTF-8"
+    options.compilerArgs.addAll(listOf("-Xlint:all", "-Werror"))
+}
+
 application {
     mainClass = "io.github.ryanputraa.mcpulse.cli.Main"
 }
@@ -26,6 +32,14 @@ application {
 tasks.test {
     useJUnitPlatform()
     testLogging { events("failed") }
+    finalizedBy(tasks.jacocoTestReport)
+}
+
+tasks.jacocoTestReport {
+    reports {
+        xml.required = true
+        html.required = true
+    }
 }
 
 tasks.shadowJar {
