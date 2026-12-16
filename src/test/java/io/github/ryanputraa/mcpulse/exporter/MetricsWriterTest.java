@@ -32,12 +32,20 @@ class MetricsWriterTest {
     }
 
     @Test
+    void escapesHelpText() {
+        String text = new MetricsWriter().gauge("m", "back\\slash\nnewline", 1).render();
+        assertEquals("# HELP m back\\\\slash\\nnewline\n# TYPE m gauge\nm 1\n", text);
+    }
+
+    @Test
     void formatsNumbersTheWayPrometheusReadsThem() {
         assertEquals("0.0123", MetricsWriter.format(0.0123));
         assertEquals("25565", MetricsWriter.format(25565));
+        assertEquals("-1", MetricsWriter.format(-1));
         assertEquals("1.5", MetricsWriter.format(1.5));
         assertEquals("NaN", MetricsWriter.format(Double.NaN));
         assertEquals("+Inf", MetricsWriter.format(Double.POSITIVE_INFINITY));
+        assertEquals("-Inf", MetricsWriter.format(Double.NEGATIVE_INFINITY));
         assertEquals("1e+20", MetricsWriter.format(1e20));
         assertEquals("1.25e-07", MetricsWriter.format(1.25e-7));
         assertEquals("100.5", MetricsWriter.format(100.5));

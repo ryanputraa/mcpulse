@@ -5,6 +5,7 @@ import com.fasterxml.jackson.databind.SerializationFeature;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.github.ryanputraa.mcpulse.Version;
 import io.github.ryanputraa.mcpulse.exporter.ExporterServer;
+import io.github.ryanputraa.mcpulse.exporter.ProbePolicy;
 import io.github.ryanputraa.mcpulse.exporter.Prober;
 import io.github.ryanputraa.mcpulse.exporter.Target;
 import io.github.ryanputraa.mcpulse.protocol.BedrockPinger;
@@ -231,10 +232,9 @@ public final class Main {
         if (targets.stream().map(Target::name).distinct().count() != targets.size()) {
             throw new IllegalArgumentException("target names must be unique");
         }
-        Prober prober = new Prober(new JavaPinger(timeout, SrvResolver.dns()), new BedrockPinger(timeout),
-                new QueryClient(timeout));
-        ExporterServer server = new ExporterServer(
-                new java.net.InetSocketAddress(listen.host(), listen.port()), prober, targets, anyTarget);
+        Prober prober = new Prober(timeout, SrvResolver.dns());
+        ExporterServer server = new ExporterServer(new java.net.InetSocketAddress(listen.host(), listen.port()),
+                prober, targets, anyTarget ? ProbePolicy.ANY : ProbePolicy.CONFIGURED_ONLY);
         server.start();
         out.printf("mcpulse %s listening on %s, watching %d target(s)%n", Version.get(), listen,
                 targets.size());

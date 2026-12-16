@@ -1,62 +1,109 @@
 package io.github.ryanputraa.mcpulse.exporter;
 
+import io.github.ryanputraa.mcpulse.protocol.AddressGuard;
 import io.github.ryanputraa.mcpulse.protocol.BedrockPinger;
 import io.github.ryanputraa.mcpulse.protocol.BedrockStatus;
+import io.github.ryanputraa.mcpulse.protocol.Deadline;
+import io.github.ryanputraa.mcpulse.protocol.HostPort;
 import io.github.ryanputraa.mcpulse.protocol.JavaPinger;
 import io.github.ryanputraa.mcpulse.protocol.JavaStatus;
 import io.github.ryanputraa.mcpulse.protocol.ProbeException;
 import io.github.ryanputraa.mcpulse.protocol.QueryClient;
 import io.github.ryanputraa.mcpulse.protocol.QueryResult;
+import io.github.ryanputraa.mcpulse.protocol.SrvResolver;
 import java.time.Duration;
 import java.util.List;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.FutureTask;
 
-/** Probes targets and turns the results into metrics. */
+/** Probes targets and turns the results into metrics. Safe to use from many threads at once. */
 public final class Prober {
-    private final JavaPinger java;
-    private final BedrockPinger bedrock;
-    private final QueryClient query;
+    /** Longest MOTD or version text put in a label, so one odd server can't bloat every scrape. */
+    static final int MAX_LABEL_LENGTH = 200;
 
-    public Prober(JavaPinger java, BedrockPinger bedrock, QueryClient query) {
-        this.java = java;
-        this.bedrock = bedrock;
-        this.query = query;
+    private final Duration timeout;
+    private final SrvResolver srv;
+
+    public Prober(Duration timeout, SrvResolver srv) {
+        this.timeout = timeout;
+        this.srv = srv;
+    }
+
+    public Duration timeout() {
+        return timeout;
     }
 
     public ProbeResult probe(Target target) {
+        return probe(target, timeout, AddressGuard.ALLOW_ALL);
+    }
+
+    /**
+     * Probes one target within {@code budget}. For a query target the status ping and the query
+     * run side by side (they are different sockets on the server), so a probe takes at most one
+     * budget, never two.
+     */
+    public ProbeResult probe(Target target, Duration budget, AddressGuard guard) {
         long start = System.nanoTime();
+        Deadline deadline = Deadline.after(budget);
         JavaStatus js = null;
         BedrockStatus bs = null;
         QueryResult qr = null;
         String error = null;
         String queryError = null;
         try {
+            HostPort typed = target.hostPort();
             if (target.edition() == Target.Edition.BEDROCK) {
-                bs = bedrock.ping(target.address());
+                bs = new BedrockPinger(budget, guard).ping(typed, deadline);
             } else {
-                js = java.ping(target.address());
+                JavaPinger pinger = new JavaPinger(budget, srv, guard);
+                HostPort located = pinger.locate(typed, deadline);
+                FutureTask<QueryResult> query = null;
+                if (target.query()) {
+                    // Query lives on the host the game connects to, on the game port unless told otherwise.
+                    HostPort queryAt = new HostPort(located.host(),
+                            target.queryPort() > 0 ? target.queryPort() : located.port(), true);
+                    QueryClient client = new QueryClient(budget, guard);
+                    query = new FutureTask<>(() -> client.query(queryAt, deadline));
+                    Thread.ofVirtual().name("query-" + target.name()).start(query);
+                }
+                try {
+                    js = pinger.ping(typed, located, deadline);
+                } finally {
+                    if (query != null) {
+                        try {
+                            qr = query.get();
+                        } catch (ExecutionException e) {
+                            queryError = message(e.getCause());
+                        }
+                    }
+                }
             }
         } catch (ProbeException e) {
             error = e.getMessage();
-        }
-        if (target.queryAddress() != null && error == null) {
-            try {
-                qr = query.query(target.queryAddress());
-            } catch (ProbeException e) {
-                queryError = e.getMessage();
-            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            error = "interrupted";
+        } catch (RuntimeException e) {
+            // A bug here must cost one target its metrics, not fail the whole scrape.
+            error = "internal error: " + e;
         }
         Duration took = Duration.ofNanos(System.nanoTime() - start);
         return new ProbeResult(target, error == null, error, js, bs, qr, queryError, took);
     }
 
+    private static String message(Throwable t) {
+        return t.getMessage() != null ? t.getMessage() : t.toString();
+    }
+
     /** Probes all targets at once, one virtual thread each, so a slow server doesn't hold up the rest. */
-    public List<ProbeResult> probeAll(List<Target> targets) {
+    public List<ProbeResult> probeAll(List<Target> targets, Duration budget) {
         try (ExecutorService pool = Executors.newVirtualThreadPerTaskExecutor()) {
-            List<Future<ProbeResult>> futures = targets.stream().map(t -> pool.submit(() -> probe(t))).toList();
+            List<Future<ProbeResult>> futures = targets.stream()
+                    .map(t -> pool.submit(() -> probe(t, budget, AddressGuard.ALLOW_ALL)))
+                    .toList();
             return futures.stream().map(f -> {
                 try {
                     return f.get();
@@ -72,41 +119,45 @@ public final class Prober {
 
     public static void write(MetricsWriter m, ProbeResult r) {
         String name = r.target().name();
-        String edition = r.target().edition().name().toLowerCase();
-        m.gauge("minecraft_up", "1 if the server answered the status ping.", r.up() ? 1 : 0,
-                "target", name, "edition", edition);
-        m.gauge("minecraft_probe_duration_seconds", "Time taken by the whole probe.", seconds(r.took()),
-                "target", name);
+        m.gauge("minecraft_up", "1 if the server answered the status ping, 0 if not.", r.up() ? 1 : 0,
+                "target", name, "edition", r.target().edition().label());
+        m.gauge("minecraft_probe_duration_seconds", "How long the whole probe took, query included.",
+                seconds(r.took()), "target", name);
         if (r.java() != null) {
             JavaStatus s = r.java();
-            m.gauge("minecraft_players_online", "Players online.", s.playersOnline(), "target", name);
-            m.gauge("minecraft_players_max", "Player slots.", s.playersMax(), "target", name);
-            m.gauge("minecraft_latency_seconds", "Round trip of the ping packet.", seconds(s.latency()),
-                    "target", name);
-            m.gauge("minecraft_protocol_version", "Protocol version the server reports.", s.protocol(),
-                    "target", name);
+            players(m, name, s.playersOnline(), s.playersMax(), s.latency(), s.protocol());
             m.gauge("minecraft_server_info", "Version and MOTD as labels; always 1.", 1,
-                    "target", name, "version", s.versionName(), "motd", s.motd());
+                    "target", name, "version", label(s.versionName()), "motd", label(s.motd()));
         }
         if (r.bedrock() != null) {
             BedrockStatus s = r.bedrock();
-            m.gauge("minecraft_players_online", "Players online.", s.playersOnline(), "target", name);
-            m.gauge("minecraft_players_max", "Player slots.", s.playersMax(), "target", name);
-            m.gauge("minecraft_latency_seconds", "Round trip of the ping packet.", seconds(s.latency()),
-                    "target", name);
-            m.gauge("minecraft_protocol_version", "Protocol version the server reports.", s.protocol(),
-                    "target", name);
+            players(m, name, s.playersOnline(), s.playersMax(), s.latency(), s.protocol());
             m.gauge("minecraft_server_info", "Version and MOTD as labels; always 1.", 1,
-                    "target", name, "version", s.version(), "motd", s.motd());
+                    "target", name, "version", label(s.version()), "motd", label(s.motd()));
         }
-        if (r.target().queryAddress() != null) {
-            m.gauge("minecraft_query_up", "1 if the UDP query answered.", r.query() != null ? 1 : 0,
+        if (r.target().query()) {
+            m.gauge("minecraft_query_up", "1 if the UDP query answered, 0 if not.", r.query() != null ? 1 : 0,
                     "target", name);
         }
         if (r.query() != null) {
-            m.gauge("minecraft_plugins", "Plugins the server reports through query.", r.query().plugins().size(),
-                    "target", name, "software", r.query().software());
+            m.gauge("minecraft_plugins", "Plugins the server lists through query.", r.query().plugins().size(),
+                    "target", name, "software", label(r.query().software()));
         }
+    }
+
+    private static void players(MetricsWriter m, String name, int online, int max, Duration latency, int protocol) {
+        m.gauge("minecraft_players_online", "Players online.", online, "target", name);
+        m.gauge("minecraft_players_max", "Player slots.", max, "target", name);
+        m.gauge("minecraft_latency_seconds", "Round trip of the ping packet.", seconds(latency), "target", name);
+        m.gauge("minecraft_protocol_version", "Protocol version the server reports.", protocol, "target", name);
+    }
+
+    static String label(String text) {
+        String s = text == null ? "" : text;
+        if (s.codePointCount(0, s.length()) <= MAX_LABEL_LENGTH) {
+            return s;
+        }
+        return s.substring(0, s.offsetByCodePoints(0, MAX_LABEL_LENGTH)) + "...";
     }
 
     private static double seconds(Duration d) {
