@@ -1,3 +1,10 @@
+.git
+.github
 .gradle
-build
 .idea
+build
+examples
+*.iml
+*.md
+Dockerfile
+.dockerignore
