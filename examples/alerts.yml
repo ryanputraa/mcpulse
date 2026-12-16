@@ -1,3 +1,6 @@
+# Example alerting rules for mcpulse. Check them with:
+#   promtool check rules examples/alerts.yml
+#   promtool test rules examples/alerts.test.yml
 groups:
   - name: minecraft
     rules:
@@ -9,14 +12,38 @@ groups:
         annotations:
           summary: "{{ $labels.target }} has not answered a status ping for 2 minutes"
 
+      # Servers that report 0 slots would divide by zero; leave them out.
       - alert: MinecraftServerFull
-        expr: minecraft_players_online / minecraft_players_max > 0.95
+        expr: minecraft_players_online / (minecraft_players_max > 0) > 0.95
         for: 10m
+        labels:
+          severity: warning
         annotations:
           summary: "{{ $labels.target }} is nearly full ({{ $value | humanizePercentage }})"
 
       - alert: MinecraftSlowPing
         expr: minecraft_latency_seconds > 0.25
         for: 5m
+        labels:
+          severity: warning
         annotations:
           summary: "{{ $labels.target }} pings slower than 250 ms"
+
+      # The game answers but the UDP query does not: usually enable-query is off
+      # or a firewall drops the query port.
+      - alert: MinecraftQueryDown
+        expr: minecraft_query_up == 0 and on (job, instance, target) minecraft_up == 1
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.target }} is up but does not answer the UDP query"
+
+      # mcpulse itself is gone, so none of the alerts above can fire.
+      - alert: MinecraftExporterDown
+        expr: up{job=~"minecraft.*"} == 0
+        for: 2m
+        labels:
+          severity: page
+        annotations:
+          summary: "Prometheus cannot scrape mcpulse ({{ $labels.job }}, {{ $labels.instance }})"

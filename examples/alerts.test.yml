@@ -1,0 +1,103 @@
+# Unit tests for alerts.yml: promtool test rules examples/alerts.test.yml
+rule_files:
+  - alerts.yml
+
+evaluation_interval: 30s
+
+tests:
+  - interval: 30s
+    input_series:
+      - series: 'minecraft_up{job="minecraft", instance="mcpulse:9940", target="survival", edition="java"}'
+        values: "1 1 0 0 0 0 0 0"
+      - series: 'up{job="minecraft", instance="mcpulse:9940"}'
+        values: "1x7"
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: MinecraftServerDown
+        exp_alerts: []
+      - eval_time: 3m30s
+        alertname: MinecraftServerDown
+        exp_alerts:
+          - exp_labels:
+              severity: page
+              job: minecraft
+              instance: mcpulse:9940
+              target: survival
+              edition: java
+            exp_annotations:
+              summary: "survival has not answered a status ping for 2 minutes"
+      - eval_time: 3m30s
+        alertname: MinecraftExporterDown
+        exp_alerts: []
+
+  - interval: 1m
+    input_series:
+      - series: 'minecraft_players_online{job="minecraft", instance="mcpulse:9940", target="survival"}'
+        values: "98x15"
+      - series: 'minecraft_players_max{job="minecraft", instance="mcpulse:9940", target="survival"}'
+        values: "100x15"
+      - series: 'minecraft_players_online{job="minecraft", instance="mcpulse:9940", target="noslots"}'
+        values: "3x15"
+      - series: 'minecraft_players_max{job="minecraft", instance="mcpulse:9940", target="noslots"}'
+        values: "0x15"
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: MinecraftServerFull
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: minecraft
+              instance: mcpulse:9940
+              target: survival
+            exp_annotations:
+              summary: "survival is nearly full (98%)"
+
+  - interval: 1m
+    input_series:
+      - series: 'minecraft_latency_seconds{job="minecraft", instance="mcpulse:9940", target="survival"}'
+        values: "0.4x10"
+      - series: 'minecraft_up{job="minecraft", instance="mcpulse:9940", target="survival", edition="java"}'
+        values: "1x10"
+      - series: 'minecraft_query_up{job="minecraft", instance="mcpulse:9940", target="survival"}'
+        values: "0x10"
+      - series: 'minecraft_up{job="minecraft", instance="mcpulse:9940", target="lobby", edition="java"}'
+        values: "0x10"
+      - series: 'minecraft_query_up{job="minecraft", instance="mcpulse:9940", target="lobby"}'
+        values: "0x10"
+    alert_rule_test:
+      - eval_time: 6m
+        alertname: MinecraftSlowPing
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: minecraft
+              instance: mcpulse:9940
+              target: survival
+            exp_annotations:
+              summary: "survival pings slower than 250 ms"
+      # lobby is down altogether, so only MinecraftServerDown should speak for it.
+      - eval_time: 6m
+        alertname: MinecraftQueryDown
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: minecraft
+              instance: mcpulse:9940
+              target: survival
+            exp_annotations:
+              summary: "survival is up but does not answer the UDP query"
+
+  - interval: 30s
+    input_series:
+      - series: 'up{job="minecraft-probe", instance="survival"}'
+        values: "0x8"
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: MinecraftExporterDown
+        exp_alerts:
+          - exp_labels:
+              severity: page
+              job: minecraft-probe
+              instance: survival
+            exp_annotations:
+              summary: "Prometheus cannot scrape mcpulse (minecraft-probe, survival)"

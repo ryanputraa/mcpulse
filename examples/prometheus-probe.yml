@@ -1,0 +1,26 @@
+global:
+  scrape_interval: 30s
+  scrape_timeout: 10s
+
+rule_files:
+  - alerts.yml
+
+# Probe each server with its own request to /probe, blackbox-exporter style.
+# Every server then gets its own scrape interval, timeout and `up` series.
+#
+# The targets here are names given to mcpulse with --target NAME=ADDRESS.
+# Addresses (play.example.net, bedrock://host:19132) only work if mcpulse
+# was started with --allow-target or --allow-any-target; see the README.
+scrape_configs:
+  - job_name: minecraft-probe
+    metrics_path: /probe
+    static_configs:
+      - targets: [survival, lobby, pe]
+    relabel_configs:
+      - source_labels: [__address__]
+        target_label: __param_target
+      - source_labels: [__param_target]
+        target_label: instance
+      - target_label: __address__
+        replacement: mcpulse:9940
+

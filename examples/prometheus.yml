@@ -1,23 +1,16 @@
-rule_files:
-  - /etc/prometheus/alerts.yml
+global:
+  scrape_interval: 30s
+  # mcpulse fits its probes into this (it reads the timeout Prometheus sends),
+  # so a slow server shows up as minecraft_up 0, not as a failed scrape.
+  scrape_timeout: 10s
 
-# Scrape everything mcpulse was started with, every 30 seconds.
+rule_files:
+  - alerts.yml
+
+# Scrape every server mcpulse was started with (--target / MCPULSE_TARGETS).
+# All servers come back from one /metrics request, told apart by the
+# "target" label. For one scrape per server, see prometheus-probe.yml.
 scrape_configs:
   - job_name: minecraft
-    scrape_interval: 30s
     static_configs:
       - targets: ["mcpulse:9940"]
-
-  # Or probe each server separately, blackbox-exporter style, so each one
-  # gets its own scrape timeout and `up` series.
-  - job_name: minecraft-probe
-    metrics_path: /probe
-    static_configs:
-      - targets: [survival, lobby, pe]
-    relabel_configs:
-      - source_labels: [__address__]
-        target_label: __param_target
-      - source_labels: [__param_target]
-        target_label: instance
-      - target_label: __address__
-        replacement: mcpulse:9940
