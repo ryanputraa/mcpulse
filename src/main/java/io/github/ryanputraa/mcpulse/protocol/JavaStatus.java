@@ -8,7 +8,8 @@ import java.util.List;
  *
  * @param address where the status came from, after following SRV records
  * @param favicon the {@code data:image/png;base64,...} URI the server sent, or null
- * @param raw the status JSON
+ * @param raw the status JSON, or for a legacy ping the kick message text
+ * @param legacy true when the server only spoke the pre-1.7 ping
  */
 public record JavaStatus(
         HostPort address,
@@ -20,7 +21,8 @@ public record JavaStatus(
         String motd,
         String favicon,
         Duration latency,
-        String raw) {
+        String raw,
+        boolean legacy) {
 
     public boolean hasFavicon() {
         return favicon != null;

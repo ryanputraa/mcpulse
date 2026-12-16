@@ -5,6 +5,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
+import java.io.DataOutputStream;
 import java.io.EOFException;
 import java.io.FilterInputStream;
 import java.io.IOException;
@@ -23,6 +24,8 @@ import java.util.Optional;
 /**
  * The Java Edition Server List Ping (1.7 and later): handshake, status request, then a ping for
  * latency. This is what the multiplayer screen does, so it needs nothing enabled on the server.
+ * Servers older than 1.7 don't understand it; for them the pinger falls back to the legacy
+ * {@code 0xFE} ping on a fresh connection.
  */
 public final class JavaPinger {
     public static final int DEFAULT_PORT = 25565;
@@ -32,6 +35,8 @@ public final class JavaPinger {
      * make us allocate whatever length it claims.
      */
     static final int MAX_PACKET_BYTES = 256 * 1024;
+    /** Protocol number of 1.6.x, which the legacy ping announces. */
+    private static final int LEGACY_PROTOCOL = 74;
     private static final byte[] STATUS_REQUEST = {0x01, 0x00}; // length 1, packet 0x00
     private static final ObjectMapper JSON = new ObjectMapper();
 
@@ -72,6 +77,19 @@ public final class JavaPinger {
      * proxies such as Velocity and BungeeCord route on that name.
      */
     public JavaStatus ping(HostPort typed, HostPort target, Deadline deadline) throws ProbeException {
+        try {
+            return modern(typed, target, deadline);
+        } catch (NotModernException e) {
+            try {
+                return legacy(typed, target, deadline);
+            } catch (ProbeException legacyFailed) {
+                // The modern attempt's reason is the more useful one to show.
+                throw new ProbeException(e.getMessage(), e.getCause());
+            }
+        }
+    }
+
+    private JavaStatus modern(HostPort typed, HostPort target, Deadline deadline) throws ProbeException {
         InetSocketAddress to = Net.resolve(target, guard);
         try (Socket socket = new Socket()) {
             socket.connect(to, deadline.remainingMillis());
@@ -93,9 +111,18 @@ public final class JavaPinger {
                 return withLatency(status, pong(in, out).orElse(latency));
             } catch (EOFException e) {
                 if (raw.count() == 0) {
-                    throw new ProbeException("the server closed the connection before answering", e);
+                    throw new NotModernException("the server closed the connection before answering", e);
+                }
+                if (raw.first() == 0xFF) {
+                    throw new NotModernException("the server answered with an old-style kick packet", e);
                 }
                 throw new ProbeException("the server closed the connection partway through its answer", e);
+            } catch (ProbeException e) {
+                // A pre-1.7 server kicks with 0xFF, which can also start a status packet's length.
+                if (raw.first() == 0xFF) {
+                    throw new NotModernException(e.getMessage(), e);
+                }
+                throw e;
             }
         } catch (ProbeException e) {
             throw e;
@@ -127,7 +154,7 @@ public final class JavaPinger {
 
     private static JavaStatus withLatency(JavaStatus s, Duration latency) {
         return new JavaStatus(s.address(), s.versionName(), s.protocol(), s.playersOnline(), s.playersMax(),
-                s.playerSample(), s.motd(), s.favicon(), latency, s.raw());
+                s.playerSample(), s.motd(), s.favicon(), latency, s.raw(), s.legacy());
     }
 
     static byte[] handshake(String host, int port) {
@@ -209,7 +236,96 @@ public final class JavaPinger {
                 ChatText.plain(root.get("description")),
                 favicon != null && favicon.isTextual() ? favicon.asText() : null,
                 latency,
-                json);
+                json,
+                false);
+    }
+
+    private JavaStatus legacy(HostPort typed, HostPort target, Deadline deadline) throws ProbeException {
+        InetSocketAddress to = Net.resolve(target, guard);
+        try (Socket socket = new Socket()) {
+            socket.connect(to, deadline.remainingMillis());
+            socket.setTcpNoDelay(true);
+            DataInputStream in = new DataInputStream(new DeadlineInputStream(socket, deadline));
+            long sent = System.nanoTime();
+            socket.getOutputStream().write(legacyPing(typed.host(), target.port()));
+            socket.getOutputStream().flush();
+            if (in.readUnsignedByte() != 0xFF) {
+                throw new ProbeException("not a Minecraft server");
+            }
+            // The length is in UTF-16 units, so it can't exceed 128 KiB of bytes.
+            byte[] text = new byte[in.readUnsignedShort() * 2];
+            in.readFully(text);
+            Duration latency = Duration.ofNanos(System.nanoTime() - sent);
+            return parseLegacy(target, new String(text, StandardCharsets.UTF_16BE), latency);
+        } catch (ProbeException e) {
+            throw e;
+        } catch (SocketTimeoutException e) {
+            throw deadline.timedOut(e);
+        } catch (IOException e) {
+            throw new ProbeException(Net.describe(e), e);
+        }
+    }
+
+    /** The 1.6 ping: {@code FE 01}, then an {@code MC|PingHost} plugin message with the address. */
+    static byte[] legacyPing(String host, int port) {
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        DataOutputStream out = new DataOutputStream(bytes);
+        try {
+            out.writeByte(0xFE);
+            out.writeByte(0x01);
+            out.writeByte(0xFA);
+            String channel = "MC|PingHost";
+            out.writeShort(channel.length());
+            out.writeChars(channel);
+            out.writeShort(7 + 2 * host.length());
+            out.writeByte(LEGACY_PROTOCOL);
+            out.writeShort(host.length());
+            out.writeChars(host);
+            out.writeInt(port);
+        } catch (IOException e) {
+            throw new UncheckedIOException(e); // can't happen writing to memory
+        }
+        return bytes.toByteArray();
+    }
+
+    /**
+     * The kick message a pre-1.7 server answers a ping with: {@code §1\0protocol\0version\0motd\0
+     * online\0max} from 1.4 on, or {@code motd§online§max} from Beta 1.8 to 1.3.
+     */
+    static JavaStatus parseLegacy(HostPort address, String text, Duration latency) throws ProbeException {
+        if (text.startsWith("§1\0")) {
+            String[] f = text.split("\0", -1);
+            if (f.length < 6) {
+                throw new ProbeException("unexpected legacy ping answer");
+            }
+            return new JavaStatus(address, ChatText.clean(f[2]), toInt(f[1], -1), toInt(f[4], 0), toInt(f[5], 0),
+                    List.of(), ChatText.clean(f[3]), null, latency, text, true);
+        }
+        int max = text.lastIndexOf('§');
+        int online = max > 0 ? text.lastIndexOf('§', max - 1) : -1;
+        if (online < 0) {
+            throw new ProbeException("unexpected legacy ping answer");
+        }
+        return new JavaStatus(address, "", -1, toInt(text.substring(online + 1, max), 0),
+                toInt(text.substring(max + 1), 0), List.of(), ChatText.clean(text.substring(0, online)), null,
+                latency, text, true);
+    }
+
+    private static int toInt(String s, int fallback) {
+        try {
+            return Integer.parseInt(s.strip());
+        } catch (NumberFormatException e) {
+            return fallback;
+        }
+    }
+
+    /** Reached the server, but it doesn't speak the 1.7+ protocol; worth a legacy ping. */
+    private static final class NotModernException extends ProbeException {
+        private static final long serialVersionUID = 1L;
+
+        NotModernException(String message, Throwable cause) {
+            super(message, cause);
+        }
     }
 
     /** Applies what is left of the deadline as the socket timeout before every read. */
@@ -217,6 +333,7 @@ public final class JavaPinger {
         private final Socket socket;
         private final Deadline deadline;
         private long count;
+        private int first = -1;
 
         DeadlineInputStream(Socket socket, Deadline deadline) throws IOException {
             super(socket.getInputStream());
@@ -228,11 +345,18 @@ public final class JavaPinger {
             return count;
         }
 
+        int first() {
+            return first;
+        }
+
         @Override
         public int read() throws IOException {
             socket.setSoTimeout(deadline.remainingMillis());
             int b = super.read();
             if (b >= 0) {
+                if (count == 0) {
+                    first = b;
+                }
                 count++;
             }
             return b;
@@ -243,6 +367,9 @@ public final class JavaPinger {
             socket.setSoTimeout(deadline.remainingMillis());
             int n = super.read(buf, off, len);
             if (n > 0) {
+                if (count == 0) {
+                    first = buf[off] & 0xFF;
+                }
                 count += n;
             }
             return n;

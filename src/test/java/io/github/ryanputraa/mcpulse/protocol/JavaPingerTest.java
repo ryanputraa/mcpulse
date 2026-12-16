@@ -38,6 +38,7 @@ class JavaPingerTest {
             assertEquals("My Server", s.motd());
             assertTrue(s.hasFavicon());
             assertEquals("data:image/png;base64,iVBORw0KGgo=", s.favicon());
+            assertFalse(s.legacy());
             assertTrue(s.latency().compareTo(Duration.ofSeconds(2)) < 0);
 
             FakeJavaServer.Handshake h = server.handshakes.getFirst();
@@ -154,6 +155,72 @@ class JavaPingerTest {
             server.raw = java.util.Arrays.copyOf(full, 20);
             ProbeException e = assertThrows(ProbeException.class, () -> pinger(1000).ping(server.address()));
             assertTrue(e.getMessage().contains("partway"), e.getMessage());
+        }
+    }
+
+    @Test
+    void aStatusPacketStartingWith0xFFIsStillAModernStatus() throws Exception {
+        // A packet length of 127 + 128n encodes with 0xFF first, like an old server's kick packet.
+        String base = FakeJavaServer.status(1, 2, "\"x\"");
+        String json = base;
+        for (int pad = 0; FakeJavaServer.statusPacket(json)[0] != (byte) 0xFF; pad++) {
+            json = base.replace("\"enforcesSecureChat\"", "\"pad\":\"" + "p".repeat(pad) + "\",\"enforcesSecureChat\"");
+        }
+        try (FakeJavaServer server = new FakeJavaServer(json)) {
+            JavaStatus s = pinger(2000).ping(server.address());
+            assertFalse(s.legacy());
+            assertEquals("x", s.motd());
+        }
+    }
+
+    @Test
+    void fallsBackToTheLegacyPingForPre17Servers() throws Exception {
+        try (FakeJavaServer server = new FakeJavaServer("{}")) {
+            server.mode = FakeJavaServer.Mode.LEGACY;
+            JavaStatus s = pinger(2000).ping(server.address());
+            assertTrue(s.legacy());
+            assertEquals("1.6.4", s.versionName());
+            assertEquals(74, s.protocol());
+            assertEquals("A Legacy Server", s.motd());
+            assertEquals(3, s.playersOnline());
+            assertEquals(20, s.playersMax());
+            assertNull(s.favicon());
+            assertEquals(2, server.connections.get());
+
+            server.legacyReply = "§eBeta§r server§5§10";
+            s = pinger(2000).ping(server.address());
+            assertEquals("Beta server", s.motd());
+            assertEquals(5, s.playersOnline());
+            assertEquals(10, s.playersMax());
+            assertEquals(-1, s.protocol());
+        }
+    }
+
+    @Test
+    void writesTheLegacyPingTheWay16ClientsDid() {
+        byte[] ping = JavaPinger.legacyPing("ab", 25565);
+        byte[] expected = {
+            (byte) 0xFE, 0x01, (byte) 0xFA,
+            0x00, 0x0B, 0, 'M', 0, 'C', 0, '|', 0, 'P', 0, 'i', 0, 'n', 0, 'g', 0, 'H', 0, 'o', 0, 's', 0, 't',
+            0x00, 0x0B, 74, 0x00, 0x02, 0, 'a', 0, 'b', 0x00, 0x00, 0x63, (byte) 0xDD
+        };
+        assertArrayEquals(expected, ping);
+    }
+
+    @Test
+    void rejectsLegacyAnswersItCannotRead() {
+        HostPort h = new HostPort("h", 1, true);
+        assertThrows(ProbeException.class, () -> JavaPinger.parseLegacy(h, "§1\u000074\u0000short", Duration.ZERO));
+        assertThrows(ProbeException.class, () -> JavaPinger.parseLegacy(h, "no separators", Duration.ZERO));
+    }
+
+    @Test
+    void reportsTheModernFailureWhenTheLegacyPingFailsToo() throws Exception {
+        try (FakeJavaServer server = new FakeJavaServer("{}")) {
+            server.mode = FakeJavaServer.Mode.LEGACY;
+            server.legacyReply = "garbage";
+            ProbeException e = assertThrows(ProbeException.class, () -> pinger(1000).ping(server.address()));
+            assertEquals("the server closed the connection before answering", e.getMessage());
         }
     }
 
