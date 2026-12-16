@@ -4,6 +4,7 @@ import java.io.IOException;
 import java.net.DatagramPacket;
 import java.net.DatagramSocket;
 import java.net.InetSocketAddress;
+import java.net.PortUnreachableException;
 import java.net.SocketTimeoutException;
 import java.nio.BufferUnderflowException;
 import java.nio.ByteBuffer;
@@ -24,41 +25,71 @@ public final class BedrockPinger {
     private static final int ATTEMPTS = 2;
 
     private final Duration timeout;
+    private final AddressGuard guard;
 
     public BedrockPinger(Duration timeout) {
+        this(timeout, AddressGuard.ALLOW_ALL);
+    }
+
+    public BedrockPinger(Duration timeout, AddressGuard guard) {
         this.timeout = timeout;
+        this.guard = guard;
     }
 
     public BedrockStatus ping(String address) throws ProbeException {
-        HostPort target = HostPort.parse(address, DEFAULT_PORT);
-        // UDP can lose a packet, so give it a second try inside the same overall timeout.
-        int perTry = (int) Math.max(1, timeout.toMillis() / ATTEMPTS);
+        return ping(HostPort.parse(address, DEFAULT_PORT), Deadline.after(timeout));
+    }
+
+    /**
+     * Pings {@code target}, sending a second ping halfway through the time left if the first gets
+     * no answer, since UDP can lose a packet. Each ping carries its own number in the time field,
+     * which the server echoes, so a late answer to the first ping is still timed correctly.
+     */
+    public BedrockStatus ping(HostPort target, Deadline deadline) throws ProbeException {
+        InetSocketAddress to = Net.resolve(target, guard);
+        // Connecting a UDP socket makes the OS drop datagrams from anyone but the server.
         try (DatagramSocket socket = new DatagramSocket()) {
-            socket.setSoTimeout(perTry);
-            InetSocketAddress to = new InetSocketAddress(target.host(), target.port());
-            if (to.isUnresolved()) {
-                throw new ProbeException("unknown host " + target.host());
-            }
-            for (int attempt = 1; attempt <= ATTEMPTS; attempt++) {
-                long time = System.currentTimeMillis();
-                byte[] ping = ping(time, ThreadLocalRandom.current().nextLong());
-                long sent = System.nanoTime();
-                socket.send(new DatagramPacket(ping, ping.length, to));
-                byte[] buf = new byte[2048];
-                DatagramPacket reply = new DatagramPacket(buf, buf.length);
-                try {
-                    socket.receive(reply);
-                } catch (SocketTimeoutException e) {
-                    continue;
+            socket.connect(to);
+            long base = ThreadLocalRandom.current().nextLong(0, Long.MAX_VALUE / 2);
+            long guid = ThreadLocalRandom.current().nextLong();
+            long[] sentAt = new long[ATTEMPTS];
+            byte[] buf = new byte[65536];
+            for (int attempt = 0; attempt < ATTEMPTS; attempt++) {
+                byte[] ping = ping(base + attempt, guid);
+                sentAt[attempt] = System.nanoTime();
+                socket.send(new DatagramPacket(ping, ping.length));
+                long waitUntil = sentAt[attempt] + deadline.remaining().toNanos() / (ATTEMPTS - attempt);
+                while (true) {
+                    long left = waitUntil - System.nanoTime();
+                    if (left <= 0) {
+                        break;
+                    }
+                    socket.setSoTimeout((int) Math.max(1, left / 1_000_000));
+                    DatagramPacket reply = new DatagramPacket(buf, buf.length);
+                    try {
+                        socket.receive(reply);
+                    } catch (SocketTimeoutException e) {
+                        break;
+                    }
+                    long received = System.nanoTime();
+                    byte[] packet = Arrays.copyOf(buf, reply.getLength());
+                    if (packet.length == 0 || packet[0] != UNCONNECTED_PONG) {
+                        continue; // something else the server sent; keep waiting for the pong
+                    }
+                    Pong pong = readPong(packet);
+                    long which = pong.time() - base;
+                    // Servers are meant to echo the time; if one doesn't, time from the last ping.
+                    long sent = which >= 0 && which <= attempt ? sentAt[(int) which] : sentAt[attempt];
+                    return fromServerId(target, pong.serverId(), Duration.ofNanos(received - sent));
                 }
-                Duration latency = Duration.ofNanos(System.nanoTime() - sent);
-                return parse(target, Arrays.copyOf(buf, reply.getLength()), latency);
             }
-            throw new ProbeException("no answer after " + timeout.toMillis() + " ms");
+            throw new ProbeException("no answer after " + deadline.budget().toMillis() + " ms");
         } catch (ProbeException e) {
             throw e;
+        } catch (PortUnreachableException e) {
+            throw new ProbeException("nothing is listening on UDP port " + target.port(), e);
         } catch (IOException e) {
-            throw new ProbeException(JavaPinger.describe(e), e);
+            throw new ProbeException(Net.describe(e), e);
         }
     }
 
@@ -68,13 +99,28 @@ public final class BedrockPinger {
         return b.array();
     }
 
-    static BedrockStatus parse(HostPort address, byte[] packet, Duration latency) throws ProbeException {
+    /** Builds a pong; used by tests and handy for anyone writing a fake server. */
+    public static byte[] encodePong(long time, long serverGuid, String serverId) {
+        byte[] id = serverId.getBytes(StandardCharsets.UTF_8);
+        ByteBuffer b = ByteBuffer.allocate(1 + 8 + 8 + MAGIC.length + 2 + id.length);
+        b.put(UNCONNECTED_PONG).putLong(time).putLong(serverGuid).put(MAGIC).putShort((short) id.length).put(id);
+        return b.array();
+    }
+
+    /** The time field of a ping, which the pong must echo. */
+    public static long pingTime(byte[] ping) {
+        return ByteBuffer.wrap(ping, 1, 8).getLong();
+    }
+
+    private record Pong(long time, String serverId) {}
+
+    private static Pong readPong(byte[] packet) throws ProbeException {
         try {
             ByteBuffer b = ByteBuffer.wrap(packet);
             if (b.get() != UNCONNECTED_PONG) {
                 throw new ProbeException("not a RakNet unconnected pong");
             }
-            b.getLong(); // echoed time
+            long time = b.getLong(); // echoed from the ping
             b.getLong(); // server GUID
             byte[] magic = new byte[MAGIC.length];
             b.get(magic);
@@ -84,10 +130,14 @@ public final class BedrockPinger {
             int length = Short.toUnsignedInt(b.getShort());
             byte[] text = new byte[length];
             b.get(text);
-            return fromServerId(address, new String(text, StandardCharsets.UTF_8), latency);
+            return new Pong(time, new String(text, StandardCharsets.UTF_8));
         } catch (BufferUnderflowException e) {
             throw new ProbeException("the pong was cut short", e);
         }
+    }
+
+    static BedrockStatus parse(HostPort address, byte[] packet, Duration latency) throws ProbeException {
+        return fromServerId(address, readPong(packet).serverId(), latency);
     }
 
     /**
@@ -97,18 +147,18 @@ public final class BedrockPinger {
     static BedrockStatus fromServerId(HostPort address, String raw, Duration latency) throws ProbeException {
         String[] f = raw.split(";", -1);
         if (f.length < 6) {
-            throw new ProbeException("unexpected server ID: " + raw);
+            throw new ProbeException("unexpected server ID: " + ChatText.oneLine(raw, 80));
         }
         return new BedrockStatus(
                 address,
-                f[0],
-                ChatText.stripFormatting(f[1]).strip(),
+                ChatText.clean(f[0]),
+                ChatText.clean(f[1]),
                 parseInt(f[2]),
-                f[3],
+                ChatText.clean(f[3]),
                 parseInt(f[4]),
                 parseInt(f[5]),
-                f.length > 7 ? ChatText.stripFormatting(f[7]).strip() : "",
-                f.length > 8 ? f[8] : "",
+                f.length > 7 ? ChatText.clean(f[7]) : "",
+                f.length > 8 ? ChatText.clean(f[8]) : "",
                 latency,
                 raw);
     }

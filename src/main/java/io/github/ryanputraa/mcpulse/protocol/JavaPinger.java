@@ -212,10 +212,6 @@ public final class JavaPinger {
                 json);
     }
 
-    static String describe(IOException e) {
-        return Net.describe(e);
-    }
-
     /** Applies what is left of the deadline as the socket timeout before every read. */
     private static final class DeadlineInputStream extends FilterInputStream {
         private final Socket socket;
