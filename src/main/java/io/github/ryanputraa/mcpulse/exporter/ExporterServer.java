@@ -1,6 +1,7 @@
 package io.github.ryanputraa.mcpulse.exporter;
 
 import com.sun.net.httpserver.HttpExchange;
+import io.github.ryanputraa.mcpulse.Version;
 import com.sun.net.httpserver.HttpServer;
 import java.io.IOException;
 import java.io.OutputStream;
@@ -23,8 +24,6 @@ import java.util.concurrent.Executors;
  * </ul>
  */
 public final class ExporterServer implements AutoCloseable {
-    public static final String VERSION = "0.1.0";
-
     private final HttpServer http;
     private final Prober prober;
     private final List<Target> targets;
@@ -57,7 +56,7 @@ public final class ExporterServer implements AutoCloseable {
 
     private void metrics(HttpExchange ex) throws IOException {
         MetricsWriter m = new MetricsWriter();
-        m.gauge("mcpulse_build_info", "mcpulse version; always 1.", 1, "version", VERSION);
+        m.gauge("mcpulse_build_info", "mcpulse version; always 1.", 1, "version", Version.get());
         prober.probeAll(targets).forEach(r -> Prober.write(m, r));
         send(ex, 200, "text/plain; version=0.0.4; charset=utf-8", m.render());
     }
@@ -92,7 +91,7 @@ public final class ExporterServer implements AutoCloseable {
             send(ex, 404, "text/plain; charset=utf-8", "not found\n");
             return;
         }
-        StringBuilder html = new StringBuilder("<!doctype html><title>mcpulse</title><h1>mcpulse " + VERSION
+        StringBuilder html = new StringBuilder("<!doctype html><title>mcpulse</title><h1>mcpulse " + Version.get()
                 + "</h1><p><a href=\"/metrics\">/metrics</a></p><ul>");
         for (Target t : targets) {
             String n = t.name().replace("&", "&amp;").replace("<", "&lt;").replace("\"", "&quot;");

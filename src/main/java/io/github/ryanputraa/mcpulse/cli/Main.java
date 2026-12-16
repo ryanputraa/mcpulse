@@ -3,6 +3,7 @@ package io.github.ryanputraa.mcpulse.cli;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.SerializationFeature;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import io.github.ryanputraa.mcpulse.Version;
 import io.github.ryanputraa.mcpulse.exporter.ExporterServer;
 import io.github.ryanputraa.mcpulse.exporter.Prober;
 import io.github.ryanputraa.mcpulse.exporter.Target;
@@ -51,7 +52,7 @@ public final class Main {
                 case "status" -> status(List.of(args).subList(1, args.length), out, err);
                 case "serve" -> serve(List.of(args).subList(1, args.length), out);
                 case "--version", "version" -> {
-                    out.println("mcpulse " + ExporterServer.VERSION);
+                    out.println("mcpulse " + Version.get());
                     yield 0;
                 }
                 default -> throw new IllegalArgumentException("unknown command " + args[0]);
@@ -235,7 +236,7 @@ public final class Main {
         ExporterServer server = new ExporterServer(
                 new java.net.InetSocketAddress(listen.host(), listen.port()), prober, targets, anyTarget);
         server.start();
-        out.printf("mcpulse %s listening on %s, watching %d target(s)%n", ExporterServer.VERSION, listen,
+        out.printf("mcpulse %s listening on %s, watching %d target(s)%n", Version.get(), listen,
                 targets.size());
         CountDownLatch stop = new CountDownLatch(1);
         Runtime.getRuntime().addShutdownHook(new Thread(() -> {

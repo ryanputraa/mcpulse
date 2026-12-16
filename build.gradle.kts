@@ -42,10 +42,31 @@ tasks.jacocoTestReport {
     }
 }
 
+tasks.processResources {
+    val projectVersion = project.version.toString()
+    inputs.property("version", projectVersion)
+    filesMatching("**/version.properties") {
+        expand("version" to projectVersion)
+    }
+}
+
 tasks.shadowJar {
     archiveClassifier = ""
     archiveFileName = "mcpulse.jar"
+    // Jackson ships as multi-release jars; keep that working and drop module descriptors,
+    // which mean nothing in a fat jar on the class path.
+    manifest {
+        attributes(
+            "Implementation-Title" to "mcpulse",
+            "Implementation-Version" to project.version,
+            "Multi-Release" to "true",
+        )
+    }
+    exclude("module-info.class", "META-INF/versions/*/module-info.class")
+    isPreserveFileTimestamps = false
+    isReproducibleFileOrder = true
 }
 
+// The fat jar is the only artifact; the plain jar and its scripts would ship without the code.
 tasks.jar { enabled = false }
-tasks.named("distZip") { dependsOn(tasks.shadowJar) }
+listOf("startScripts", "distZip", "distTar").forEach { tasks.named(it) { enabled = false } }

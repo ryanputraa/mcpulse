@@ -87,6 +87,6 @@ class MainTest {
     @Test
     void printsTheVersion() {
         assertEquals(0, run("--version"));
-        assertTrue(out().startsWith("mcpulse "));
+        assertEquals("mcpulse 0.1.0", out().strip());
     }
 }
