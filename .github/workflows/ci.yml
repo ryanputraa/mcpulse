@@ -5,18 +5,74 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: gradle/actions/wrapper-validation@v4
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: 21
       - uses: gradle/actions/setup-gradle@v4
-      - run: ./gradlew test shadowJar
+
+      # Compiles with -Werror, runs the tests and checks coverage.
+      - run: ./gradlew build --warning-mode fail
+
+      - name: Smoke test the jar
+        run: |
+          jar=build/libs/mcpulse.jar
+          java -jar "$jar" --version
+          # Nothing listens on port 1, so this must report the server down (exit 2).
+          set +e
+          java -jar "$jar" status --timeout 2s --json 127.0.0.1:1
+          code=$?
+          set -e
+          test "$code" -eq 2
+          java -jar "$jar" serve --listen 127.0.0.1:9940 --timeout 1s --target down=127.0.0.1:1 &
+          pid=$!
+          for _ in $(seq 1 30); do curl -fsS http://127.0.0.1:9940/metrics > metrics.txt && break; sleep 1; done
+          kill "$pid"
+          cat metrics.txt
+          grep -q 'minecraft_up{target="down",edition="java"} 0' metrics.txt
+
+      - name: Check the exposition format and example configs with promtool
+        run: |
+          docker run --rm -i --entrypoint promtool prom/prometheus:v3.5.0 \
+            check metrics < metrics.txt
+          docker run --rm -v "$PWD/examples:/work:ro" -w /work --entrypoint sh prom/prometheus:v3.5.0 -c \
+            'promtool check config prometheus.yml && promtool check config prometheus-probe.yml && promtool test rules alerts.test.yml'
+
+      - name: Check the compose file and Grafana dashboard
+        run: |
+          docker compose -f examples/docker-compose.yml config --quiet
+          python3 -m json.tool examples/grafana/dashboards/minecraft.json > /dev/null
+
       - uses: actions/upload-artifact@v4
         with:
-          name: mcpulse.jar
+          name: mcpulse-jar
           path: build/libs/mcpulse.jar
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: test-reports
+          path: |
+            build/reports/tests/test
+            build/reports/jacoco/test/html
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: false
+          load: true
+          tags: mcpulse:ci
+      - run: docker run --rm mcpulse:ci --version
