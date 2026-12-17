@@ -6,6 +6,11 @@ All notable changes to this project are written down here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- The exporter answers an unexpected error in a request handler with a 500, as
+  intended, instead of dropping the connection.
+
 ## [0.1.0] - 2026-12-16
 
 First release.

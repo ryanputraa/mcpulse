@@ -86,17 +86,21 @@ public final class ExporterServer implements AutoCloseable {
     /** Exact paths only, GET and HEAD only, and a 500 instead of a dropped connection on a bug. */
     private static HttpHandler handler(String path, Handler h) {
         return ex -> {
+            // The catch sits inside the try-with-resources: its resource is closed before an outer
+            // catch would run, and a closed exchange can't send the 500.
             try (ex) {
-                if (!ex.getRequestURI().getPath().equals(path)) {
-                    send(ex, 404, TEXT, "not found\n");
-                } else if (!ex.getRequestMethod().equals("GET") && !ex.getRequestMethod().equals("HEAD")) {
-                    ex.getResponseHeaders().set("Allow", "GET, HEAD");
-                    send(ex, 405, TEXT, "method not allowed\n");
-                } else {
-                    h.handle(ex);
+                try {
+                    if (!ex.getRequestURI().getPath().equals(path)) {
+                        send(ex, 404, TEXT, "not found\n");
+                    } else if (!ex.getRequestMethod().equals("GET") && !ex.getRequestMethod().equals("HEAD")) {
+                        ex.getResponseHeaders().set("Allow", "GET, HEAD");
+                        send(ex, 405, TEXT, "method not allowed\n");
+                    } else {
+                        h.handle(ex);
+                    }
+                } catch (RuntimeException e) {
+                    send(ex, 500, TEXT, "internal error\n");
                 }
-            } catch (RuntimeException e) {
-                send(ex, 500, TEXT, "internal error\n");
             }
         };
     }

@@ -154,6 +154,20 @@ class ExporterServerTest {
     }
 
     @Test
+    void aBugInAHandlerGetsA500NotADroppedConnection() throws Exception {
+        // A target with no address makes the index page throw, standing in for any bug.
+        Prober prober = new Prober(Duration.ofSeconds(1), SrvResolver.NONE);
+        List<Target> broken = List.of(new Target("broken", Target.Edition.JAVA, null, false, 0));
+        try (ExporterServer server = new ExporterServer(new InetSocketAddress("127.0.0.1", 0), prober, broken,
+                ProbePolicy.CONFIGURED_ONLY)) {
+            server.start();
+            HttpResponse<String> r = get(server, "/");
+            assertEquals(500, r.statusCode());
+            assertEquals("internal error\n", r.body());
+        }
+    }
+
+    @Test
     void addressesOnlyWhenAllowed() throws Exception {
         String q = URLEncoder.encode(mc.address(), StandardCharsets.UTF_8);
         try (ExporterServer closed = start(ProbePolicy.CONFIGURED_ONLY)) {
